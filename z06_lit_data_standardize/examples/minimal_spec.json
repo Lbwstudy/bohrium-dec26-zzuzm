@@ -1,0 +1,12 @@
+{
+  "case_id": "demo-z06",
+  "records": [
+    {
+      "paper_id": "p1",
+      "condition_context": "25C",
+      "metric": "V",
+      "value": "1,25",
+      "unit": "mV"
+    }
+  ]
+}
