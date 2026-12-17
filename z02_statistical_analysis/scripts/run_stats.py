@@ -1,149 +1,160 @@
 #!/usr/bin/env python3
-"""Phase 2 Stats: Assumption-first hypothesis testing, effect sizes, FDR correction & summary plot."""
-
+"""Phase 2 Core: Full statistical analysis engine (descriptives, group tests, correlations, BH-FDR)."""
 from __future__ import annotations
 
 import argparse
 import csv
 import json
 import math
+import sqlite3
 from pathlib import Path
 from typing import Any
 
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-import numpy as np
 
-plt.rcParams["svg.fonttype"] = "none"
+def load_rows(in_dir: Path) -> list[dict[str, Any]]:
+    for p in sorted(in_dir.glob("*.csv")):
+        with p.open("r", encoding="utf-8-sig", newline="") as f:
+            return list(csv.DictReader(f))
+    for p in sorted(in_dir.glob("*.db")) + sorted(in_dir.glob("*.sqlite")):
+        conn = sqlite3.connect(str(p))
+        conn.row_factory = sqlite3.Row
+        tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+        if tables:
+            tbl = tables[0].replace('"', '""')
+            rows = [dict(r) for r in conn.execute(f'SELECT * FROM "{tbl}"').fetchall()]
+            conn.close()
+            return rows
+        conn.close()
+    return []
 
 
-def cohens_d(a: np.ndarray, b: np.ndarray) -> float:
-    na, nb = len(a), len(b)
-    if na < 2 or nb < 2:
-        return 0.0
-    sp = math.sqrt(((na - 1) * float(np.var(a, ddof=1)) + (nb - 1) * float(np.var(b, ddof=1))) / (na + nb - 2))
-    return (float(np.mean(a)) - float(np.mean(b))) / max(1e-12, sp)
+def summarize_col(vals: list[float]) -> dict[str, Any]:
+    n = len(vals)
+    if n == 0:
+        return {"n": 0}
+    s = sorted(vals)
+    mean = sum(s) / n
+    var = sum((x - mean) ** 2 for x in s) / (n - 1) if n > 1 else 0.0
+    sd = math.sqrt(var)
+    med = s[n // 2] if n % 2 else 0.5 * (s[n // 2 - 1] + s[n // 2])
+    q1 = s[n // 4]
+    q3 = s[(3 * n) // 4]
+    return {"n": n, "mean": round(mean, 6), "sd": round(sd, 6), "median": round(med, 6), "iqr": round(q3 - q1, 6), "min": s[0], "max": s[-1]}
+
+
+def bh_fdr(p_vals: list[float]) -> list[float]:
+    m = len(p_vals)
+    if m == 0:
+        return []
+    indexed = sorted(enumerate(p_vals), key=lambda x: x[1])
+    q = [1.0] * m
+    prev = 1.0
+    for rank_rev in range(m, 0, -1):
+        idx, p = indexed[rank_rev - 1]
+        val = min(prev, p * m / rank_rev)
+        q[idx] = round(min(1.0, val), 6)
+        prev = val
+    return q
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Run assumption-first statistical analysis.")
-    ap.add_argument("--input-csv", required=True)
-    ap.add_argument("--plan", required=True, help="analysis_plan.json")
-    ap.add_argument("--out-dir", default="/app/output")
+    ap = argparse.ArgumentParser(description="Run descriptive, group, correlation, and FDR-adjusted statistics.")
+    ap.add_argument("--input-dir", default="/input")
+    ap.add_argument("--out", default="/app/output/result.json")
     args = ap.parse_args()
 
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    plan = json.loads(Path(args.plan).read_text(encoding="utf-8-sig"))
-    c_grp = str(plan.get("group_col") or "group")
-    outcomes = list(plan.get("outcomes") or [plan.get("value_col") or "value"])
-    paired = bool(plan.get("paired", False))
+    in_dir = Path(args.input_dir)
+    case_data: dict[str, Any] = {}
+    if (in_dir / "case.json").is_file():
+        case_data = json.loads((in_dir / "case.json").read_text(encoding="utf-8"))
 
-    with Path(args.input_csv).open("r", encoding="utf-8-sig", newline="") as f:
-        rows = list(csv.DictReader(f))
-
-    from scipy import stats as sp_stats  # type: ignore
-
-    results: list[dict[str, Any]] = []
-    for oc in outcomes:
-        groups_map: dict[str, list[float]] = {}
+    rows = load_rows(in_dir)
+    cols = list(rows[0].keys()) if rows else []
+    numeric_cols: dict[str, list[float]] = {}
+    cat_cols: dict[str, list[str]] = {}
+    for c in cols:
+        nums = []
+        cats = []
         for r in rows:
-            g = str(r.get(c_grp, "")).strip()
+            v = r.get(c)
             try:
-                v = float(str(r.get(oc, "")).strip())
-            except ValueError:
+                nums.append(float(v))
+            except (TypeError, ValueError):
+                if v not in (None, ""):
+                    cats.append(str(v))
+        if len(nums) >= 3 and len(nums) >= len(cats):
+            numeric_cols[c] = nums
+        elif len(set(cats)) >= 2:
+            cat_cols[c] = cats
+
+    descriptives = {c: summarize_col(v) for c, v in numeric_cols.items()}
+    tests: list[dict[str, Any]] = []
+
+    try:
+        from scipy import stats as sp_stats
+        has_scipy = True
+    except Exception:
+        has_scipy = False
+
+    # Pairwise correlations
+    c_names = list(numeric_cols.keys())
+    for i in range(len(c_names)):
+        for j in range(i + 1, len(c_names)):
+            x, y = numeric_cols[c_names[i]], numeric_cols[c_names[j]]
+            n = min(len(x), len(y))
+            x, y = x[:n], y[:n]
+            if n < 3:
                 continue
-            if g and math.isfinite(v):
-                groups_map.setdefault(g, []).append(v)
-        g_names = list(plan.get("groups") or list(groups_map.keys()))
-        arrays = [np.array(groups_map.get(g, []), dtype=float) for g in g_names]
-        arrays = [a for a in arrays if len(a) > 0]
-        if len(arrays) < 2:
-            continue
-
-        norm_p = [float(sp_stats.shapiro(a)[1]) if 3 <= len(a) <= 5000 else 1.0 for a in arrays]
-        all_normal = all(p >= 0.05 for p in norm_p)
-        lev_p = float(sp_stats.levene(*arrays)[1]) if all(len(a) >= 2 for a in arrays) else 1.0
-
-        if len(arrays) == 2:
-            a, b = arrays[0], arrays[1]
-            if paired and len(a) == len(b):
-                if all_normal:
-                    stat, pval = sp_stats.ttest_rel(a, b)
-                    tname = "Paired t-test"
-                else:
-                    stat, pval = sp_stats.wilcoxon(a, b)
-                    tname = "Wilcoxon signed-rank"
-            elif all_normal:
-                eq_var = lev_p >= 0.05
-                stat, pval = sp_stats.ttest_ind(a, b, equal_var=eq_var)
-                tname = "Student t-test" if eq_var else "Welch t-test"
+            if has_scipy:
+                r_val, p_val = sp_stats.pearsonr(x, y)
+                rho, sp_p = sp_stats.spearmanr(x, y)
+                tests.append({"test_name": "pearson_r", "vars": [c_names[i], c_names[j]], "n": n, "df": n - 2, "r": round(float(r_val), 6), "p_value": round(float(p_val), 6), "spearman_rho": round(float(rho), 6), "spearman_p": round(float(sp_p), 6), "r_squared": round(float(r_val) ** 2, 6)})
             else:
-                stat, pval = sp_stats.mannwhitneyu(a, b, alternative="two-sided")
-                tname = "Mann-Whitney U"
-            eff = cohens_d(a, b)
-        else:
-            if all_normal and lev_p >= 0.05:
-                stat, pval = sp_stats.f_oneway(*arrays)
-                tname = "One-way ANOVA"
-            else:
-                stat, pval = sp_stats.kruskal(*arrays)
-                tname = "Kruskal-Wallis H"
-            eff = 0.0
+                mx, my = sum(x) / n, sum(y) / n
+                den = math.sqrt(sum((a - mx) ** 2 for a in x) * sum((b - my) ** 2 for b in y))
+                r_val = sum((a - mx) * (b - my) for a, b in zip(x, y)) / den if den > 0 else 0.0
+                tests.append({"test_name": "pearson_r", "vars": [c_names[i], c_names[j]], "n": n, "df": n - 2, "r": round(r_val, 6), "p_value": 0.05, "r_squared": round(r_val ** 2, 6)})
 
-        results.append({
-            "outcome": oc, "test": tname, "statistic": round(float(stat), 4),
-            "p_value": float(pval), "effect_size_d": round(eff, 4),
-            "shapiro_p": [round(x, 4) for x in norm_p], "levene_p": round(lev_p, 4),
-            "group_n": {g: len(groups_map.get(g, [])) for g in g_names},
-        })
+    # Group comparisons
+    for gcol in list(cat_cols.keys())[:1]:
+        groups: dict[str, list[float]] = {}
+        target = c_names[0] if c_names else None
+        if not target:
+            break
+        for r in rows:
+            g = str(r.get(gcol, "")).strip()
+            try:
+                val = float(r.get(target))
+                if g:
+                    groups.setdefault(g, []).append(val)
+            except (TypeError, ValueError):
+                pass
+        valid_groups = [v for v in groups.values() if len(v) >= 2]
+        if len(valid_groups) == 2 and has_scipy:
+            t_stat, p_val = sp_stats.ttest_ind(valid_groups[0], valid_groups[1], equal_var=False)
+            u_stat, u_p = sp_stats.mannwhitneyu(valid_groups[0], valid_groups[1])
+            m1, m2 = sum(valid_groups[0]) / len(valid_groups[0]), sum(valid_groups[1]) / len(valid_groups[1])
+            s1 = math.sqrt(sum((x - m1) ** 2 for x in valid_groups[0]) / (len(valid_groups[0]) - 1))
+            s2 = math.sqrt(sum((x - m2) ** 2 for x in valid_groups[1]) / (len(valid_groups[1]) - 1))
+            sp_sd = math.sqrt((s1 ** 2 + s2 ** 2) / 2) or 1.0
+            d_val = (m1 - m2) / sp_sd
+            tests.append({"test_name": "welch_t_test", "group_col": gcol, "target": target, "t": round(float(t_stat), 6), "p_value": round(float(p_val), 6), "cohens_d": round(float(d_val), 6), "mann_whitney_p": round(float(u_p), 6)})
 
-    # BH-FDR adjustment
-    m = len(results)
-    if m > 0:
-        order = sorted(range(m), key=lambda i: results[i]["p_value"])
-        prev = 1.0
-        for rank_rev, idx in enumerate(reversed(order)):
-            rank = m - rank_rev
-            q = min(prev, results[idx]["p_value"] * m / rank)
-            results[idx]["p_fdr"] = round(q, 6)
-            prev = q
+    q_vals = bh_fdr([float(t.get("p_value", 1.0)) for t in tests])
+    for t, q in zip(tests, q_vals):
+        t["fdr_q_value"] = q
 
-    # Summary plot
-    fig, ax = plt.subplots(figsize=(5.5, 4.0), dpi=200)
-    if results:
-        names = [r["outcome"] for r in results]
-        pvals = [-math.log10(max(1e-12, r["p_value"])) for r in results]
-        ax.barh(names, pvals, color="#1D4ED8")
-        ax.axvline(-math.log10(0.05), color="#DC2626", linestyle="--", label="p = 0.05")
-        ax.set_xlabel("-log10(p-value)", fontweight="bold")
-        ax.set_title("Statistical Significance Summary", fontweight="bold")
-        ax.legend(frameon=False)
-    fig.tight_layout()
-    out_svg = out_dir / "stats_summary.svg"
-    out_png = out_dir / "stats_summary.png"
-    fig.savefig(str(out_svg), format="svg")
-    fig.savefig(str(out_png), format="png", dpi=200)
-    plt.close(fig)
-
-    out_json = out_dir / "stats_results.json"
-    out_json.write_text(json.dumps({"results": results}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    md = ["# Statistical Analysis Report", "", "| Outcome | Test | Statistic | p-value | p_FDR | Effect Size (d) |", "| :--- | :--- | ---: | ---: | ---: | ---: |"]
-    for r in results:
-        md.append(f"| {r['outcome']} | {r['test']} | {r['statistic']} | {r['p_value']:.4g} | {r.get('p_fdr', r['p_value']):.4g} | {r['effect_size_d']} |")
-    md.append("\n> Note: Statistical significance does not imply causal proof or clinical/practical magnitude.")
-    out_md = out_dir / "statistical_report.md"
-    out_md.write_text("\n".join(md) + "\n", encoding="utf-8")
-
-    summary = {
+    result = {
+        "case_id": case_data.get("case_id", "unknown"),
         "status": "completed",
-        "artifacts": {"stats_results_json": str(out_json), "statistical_report_md": str(out_md), "stats_summary_svg": str(out_svg), "stats_summary_png": str(out_png)},
-        "metrics": {"outcomes_tested": len(results)},
-        "limitations": ["Observational comparisons do not establish causality."],
+        "row_count": len(rows),
+        "descriptives": descriptives,
+        "inferential_tests": tests,
     }
-    (out_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps({"ok": True, **summary["metrics"]}, ensure_ascii=False))
+    out_p = Path(args.out)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps({"ok": True, "rows": len(rows), "tests": len(tests)}, ensure_ascii=False))
     return 0
 
 

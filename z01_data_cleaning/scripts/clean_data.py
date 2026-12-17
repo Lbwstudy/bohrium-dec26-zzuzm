@@ -1,162 +1,127 @@
 #!/usr/bin/env python3
-"""Phase 2 Clean: Missing-sentinel distinction, normalized deduplication, unit conversion, outlier audit & reconciled report."""
-
+"""Phase 2 Core: Workorder-driven scientific table cleaning, IQR outlier flagging, zero silent imputation."""
 from __future__ import annotations
 
 import argparse
 import csv
 import json
-import math
-import re
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-
-ND_TOKENS = {"nd", "n.d.", "<lod", "bdl", "below_lod", "未检出", "未检测"}
-MISS_TOKENS = {"", "na", "n/a", "nan", "null", "none", "-999", "-9999", "."}
+SENTINELS = {"", "na", "n/a", "nan", "null", "none", "nd", "n.d.", "<lod", "-999", "-9999", "."}
 
 
-def conv_unit(val: float, u_from: str, u_to: str) -> tuple[float, bool]:
-    f = (u_from or "").strip().lower().replace("μ", "u")
-    t = (u_to or "").strip().lower().replace("μ", "u")
-    if f == t or not f or not t:
-        return val, False
-    factors = {
-        ("mg/l", "ug/ml"): 1.0, ("ug/ml", "mg/l"): 1.0,
-        ("g/l", "mg/l"): 1000.0, ("mg/l", "g/l"): 0.001,
-        ("g", "mg"): 1000.0, ("mg", "g"): 0.001,
-        ("mg", "ug"): 1000.0, ("ug", "mg"): 0.001,
-    }
-    if (f, t) in factors:
-        return val * factors[(f, t)], True
-    return val, False
+def read_csv_auto(path: Path) -> tuple[list[dict[str, str]], list[str], str]:
+    for enc in ("utf-8-sig", "utf-8", "gbk", "gb18030"):
+        try:
+            with path.open("r", encoding=enc, newline="") as f:
+                r = csv.DictReader(f)
+                rows = list(r)
+                return rows, list(r.fieldnames or []), enc
+        except UnicodeDecodeError:
+            continue
+    return [], [], "encoding_failed"
+
+
+def quantile(sorted_vals: list[float], q: float) -> float:
+    n = len(sorted_vals)
+    idx = q * (n - 1)
+    lo = int(idx)
+    hi = min(lo + 1, n - 1)
+    frac = idx - lo
+    return sorted_vals[lo] * (1 - frac) + sorted_vals[hi] * frac
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Clean scientific tabular data with full auditability.")
-    ap.add_argument("--input-csv", required=True)
-    ap.add_argument("--rules", help="Optional cleaning_rules.json")
+    ap = argparse.ArgumentParser(description="Clean scientific tables without silent imputation.")
+    ap.add_argument("--input-dir", default="/input")
     ap.add_argument("--out-dir", default="/app/output")
     args = ap.parse_args()
 
+    in_dir = Path(args.input_dir)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    rules = json.loads(Path(args.rules).read_text(encoding="utf-8-sig")) if args.rules and Path(args.rules).is_file() else {}
 
-    with Path(args.input_csv).open("r", encoding="utf-8-sig", newline="") as f:
-        rows = list(csv.DictReader(f))
-    cols = list(rows[0].keys()) if rows else []
+    case_data: dict[str, Any] = {}
+    if (in_dir / "case.json").is_file():
+        case_data = json.loads((in_dir / "case.json").read_text(encoding="utf-8"))
 
-    pk_cols = list(rules.get("primary_key") or ([cols[0]] if cols else []))
-    num_cols = list(rules.get("numeric_cols") or [])
-    unit_col = rules.get("unit_col")
-    target_unit = rules.get("target_unit", "")
-    bounds = rules.get("physical_bounds") or {}
+    csv_files = sorted(in_dir.glob("*.csv"))
+    rows, cols, enc = read_csv_auto(csv_files[0]) if csv_files else ([], [], "none")
+    pk = case_data.get("primary_key")
+    unit_factors = case_data.get("unit_conversions", {})
 
-    # 1. Normalized deduplication
-    seen_keys: dict[str, int] = {}
-    dedup_rows: list[dict[str, Any]] = []
-    dup_groups: list[dict[str, Any]] = []
-    for idx, r in enumerate(rows):
-        norm_k = "|".join(re.sub(r"\s+", "", str(r.get(k, "")).strip().lower()) for k in pk_cols)
-        if norm_k in seen_keys:
-            dup_groups.append({"key": norm_k, "kept_row": seen_keys[norm_k], "dropped_row": idx})
-            continue
-        seen_keys[norm_k] = idx
-        dedup_rows.append(dict(r))
+    seen_pk: set[str] = set()
+    cleaned_rows: list[dict[str, str]] = []
+    dup_count = 0
+    sentinel_counts = {c: 0 for c in cols}
+    true_zero_counts = {c: 0 for c in cols}
 
-    # 2. Missing-sentinel vs true-zero & unit conversion
-    missing_summary: dict[str, dict[str, int]] = {}
-    unit_conversions = 0
-    for c in num_cols:
-        missing_summary[c] = {"true_zero": 0, "nd_below_lod": 0, "missing": 0, "valid_nonzero": 0}
-        status_col = f"{c}_status"
-        for r in dedup_rows:
-            raw_s = str(r.get(c, "")).strip()
-            low = raw_s.lower()
-            if low in ND_TOKENS:
-                r[c] = ""
-                r[status_col] = "ND_below_LOD"
-                missing_summary[c]["nd_below_lod"] += 1
-            elif low in MISS_TOKENS:
-                r[c] = ""
-                r[status_col] = "missing"
-                missing_summary[c]["missing"] += 1
+    for row in rows:
+        if pk and pk in row:
+            k = str(row[pk]).strip()
+            if k in seen_pk:
+                dup_count += 1
+                continue
+            seen_pk.add(k)
+        new_row = {}
+        for c in cols:
+            v = str(row.get(c, "")).strip()
+            if v.lower() in SENTINELS:
+                sentinel_counts[c] += 1
+                new_row[c] = ""
             else:
-                try:
-                    v = float(raw_s)
-                    if unit_col and target_unit and r.get(unit_col):
-                        v, changed = conv_unit(v, str(r[unit_col]), target_unit)
-                        if changed:
-                            r["original_unit"] = r[unit_col]
-                            r[unit_col] = target_unit
-                            unit_conversions += 1
-                    r[c] = round(v, 6)
-                    if v == 0.0:
-                        r[status_col] = "true_zero"
-                        missing_summary[c]["true_zero"] += 1
-                    else:
-                        r[status_col] = "valid"
-                        missing_summary[c]["valid_nonzero"] += 1
-                except ValueError:
-                    r[status_col] = "parse_error"
-                    missing_summary[c]["missing"] += 1
+                if v in ("0", "0.0", "0.00"):
+                    true_zero_counts[c] += 1
+                if c in unit_factors:
+                    try:
+                        v = str(round(float(v) * float(unit_factors[c]), 6))
+                    except ValueError:
+                        pass
+                new_row[c] = v
+        cleaned_rows.append(new_row)
 
-    # 3. Outlier flagging (IQR + physical bounds)
-    outlier_records: list[dict[str, Any]] = []
-    for c in num_cols:
-        vals = [float(r[c]) for r in dedup_rows if isinstance(r.get(c), (int, float)) and math.isfinite(float(r[c]))]
+    iqr_outliers: dict[str, list[dict[str, Any]]] = {}
+    for c in cols:
+        vals: list[tuple[int, float]] = []
+        for idx, r in enumerate(cleaned_rows):
+            if r[c] != "":
+                try:
+                    vals.append((idx, float(r[c])))
+                except ValueError:
+                    pass
         if len(vals) >= 4:
-            q1, q3 = float(np.percentile(vals, 25)), float(np.percentile(vals, 75))
+            s = sorted(v for _, v in vals)
+            q1, q3 = quantile(s, 0.25), quantile(s, 0.75)
             iqr = q3 - q1
             lo, hi = q1 - 1.5 * iqr, q3 + 1.5 * iqr
-        else:
-            lo, hi = -1e18, 1e18
-        if c in bounds:
-            lo = max(lo, float(bounds[c].get("min", lo)))
-            hi = min(hi, float(bounds[c].get("max", hi)))
-        for ri, r in enumerate(dedup_rows):
-            v = r.get(c)
-            if isinstance(v, (int, float)) and (v < lo or v > hi):
-                r[f"{c}_outlier"] = "flagged"
-                outlier_records.append({"row": ri, "column": c, "value": v, "bounds": [round(lo, 4), round(hi, 4)], "action": "flagged_retained"})
+            flagged = [{"row_index": idx, "value": v} for idx, v in vals if v < lo or v > hi]
+            if flagged:
+                iqr_outliers[c] = flagged
 
-    out_cols = list(dict.fromkeys(k for r in dedup_rows for k in r.keys())) if dedup_rows else cols
-    out_csv = out_dir / "cleaned_data.csv"
-    with out_csv.open("w", encoding="utf-8", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=out_cols)
-        w.writeheader()
-        w.writerows(dedup_rows)
+    cleaned_csv = out_dir / "cleaned_table.csv"
+    if cols:
+        with cleaned_csv.open("w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=cols)
+            w.writeheader()
+            w.writerows(cleaned_rows)
 
-    log_payload = {
-        "raw_rows": len(rows), "cleaned_rows": len(dedup_rows),
-        "duplicates_removed": len(dup_groups), "duplicate_groups": dup_groups,
-        "unit_conversions": unit_conversions, "missing_summary": missing_summary,
-        "outliers_flagged": len(outlier_records), "outlier_records": outlier_records,
-    }
-    out_log = out_dir / "cleaning_log.json"
-    out_log.write_text(json.dumps(log_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-    md = [
-        "# Data Quality & Cleaning Report",
-        f"- Raw rows: **{len(rows)}** | Cleaned rows: **{len(dedup_rows)}** | Duplicates removed: **{len(dup_groups)}**",
-        f"- Unit conversions applied: **{unit_conversions}** | Outliers flagged (retained): **{len(outlier_records)}**",
-        "", "## Missingness & True-Zero Breakdown",
-    ]
-    for c, ms in missing_summary.items():
-        md.append(f"- `{c}`: valid={ms['valid_nonzero']}, true_zero={ms['true_zero']}, ND/LOD={ms['nd_below_lod']}, missing={ms['missing']}")
-    out_md = out_dir / "data_quality_report.md"
-    out_md.write_text("\n".join(md) + "\n", encoding="utf-8")
-
-    summary = {
+    result = {
+        "case_id": case_data.get("case_id", "unknown"),
         "status": "completed",
-        "artifacts": {"cleaned_data_csv": str(out_csv), "cleaning_log_json": str(out_log), "data_quality_report_md": str(out_md)},
-        "metrics": {"raw_rows": len(rows), "cleaned_rows": len(dedup_rows), "duplicates_removed": len(dup_groups), "outliers_flagged": len(outlier_records)},
-        "limitations": [],
+        "source_encoding": enc,
+        "raw_rows": len(rows),
+        "cleaned_rows": len(cleaned_rows),
+        "duplicates_removed": dup_count,
+        "missing_sentinel_counts": sentinel_counts,
+        "true_zero_counts": true_zero_counts,
+        "iqr_outliers": iqr_outliers,
+        "unit_conversions_applied": unit_factors,
+        "silent_imputation_performed": False,
+        "artifacts": {"cleaned_table": str(cleaned_csv)},
     }
-    (out_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps({"ok": True, **summary["metrics"]}, ensure_ascii=False))
+    (out_dir / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps({"ok": True, "raw": len(rows), "cleaned": len(cleaned_rows), "outliers": sum(len(v) for v in iqr_outliers.values())}, ensure_ascii=False))
     return 0
 
 
