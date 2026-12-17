@@ -1,0 +1,10 @@
+{
+  "primary_key": [
+    "sample_id"
+  ],
+  "numeric_cols": [
+    "conc"
+  ],
+  "unit_col": "unit",
+  "target_unit": "mg/L"
+}

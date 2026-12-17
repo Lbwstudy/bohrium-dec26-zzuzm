@@ -1,0 +1,9 @@
+{
+  "steps": [
+    {
+      "op": "load",
+      "path": "/input/data.csv",
+      "as": "raw"
+    }
+  ]
+}
